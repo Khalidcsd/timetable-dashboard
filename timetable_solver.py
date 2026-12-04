@@ -56,6 +56,11 @@ def read_sheet(path: str, name: str) -> pd.DataFrame:
     return df.reset_index(drop=True)
 
 
+def split_ids(v) -> list[str]:
+    """'A + B' or 'A, B' -> ['A', 'B'] (combined groups, co-teachers, multi-type rooms)."""
+    return [x.strip() for x in str(v).replace(",", "+").split("+") if x.strip()]
+
+
 def s(v) -> str:
     return "" if v is None or (isinstance(v, float) and pd.isna(v)) else str(v).strip()
 
@@ -75,6 +80,10 @@ class Slot:
     pos: int  # position within the day (0-based, chronological, non-break only)
     start: int
     end: int
+    allowed: frozenset = frozenset()  # allowed session types (lower-case); empty = all
+
+    def allows(self, stype: str) -> bool:
+        return not self.allowed or stype.lower() in self.allowed
 
     @property
     def hours(self) -> float:
@@ -89,10 +98,12 @@ class Session:
     course: str
     name: str
     stype: str
-    group: str
-    teacher: str
+    group: str  # display, e.g. "TECH2 + EFY"
+    teacher: str  # display ids, e.g. "T01 + T02"
     duration: int
     room_type: str
+    groups: list = field(default_factory=list)
+    teachers: list = field(default_factory=list)
     candidates: list = field(default_factory=list)  # (start_pos_index_in_day_slots, day, room_id, var)
 
 
@@ -120,6 +131,11 @@ def load(path: str) -> Data:
             "name": s(r["Full Name"]) or s(r["Teacher ID"]),
             "max_week": num(r["Max Teaching Hours / Week"], 999),
             "max_day": num(r["Max Hours / Day"], 999),
+            # work-pattern fields (all optional columns)
+            "max_days": int(num(r.get("Max Working Days / Week"), 0)) or None,
+            "days_off_raw": s(r.get("Days Off (never)", "")),
+            "pref_days_raw": s(r.get("Preferred Days", "")),
+            "priority": num(r.get("Priority (1-5)"), 3) or 3,
         }
         for _, r in t.iterrows()
     }
@@ -130,6 +146,7 @@ def load(path: str) -> Data:
             "name": s(r["Room Name"]) or s(r["Room ID"]),
             "capacity": num(r["Capacity"], 0),
             "type": s(r["Room Type"]),
+            "types": {x.lower() for x in split_ids(s(r["Room Type"]))},
         }
         for _, r in rm.iterrows()
     }
@@ -139,14 +156,16 @@ def load(path: str) -> Data:
         s(r["Group ID"]): {
             "name": s(r["Group Name"]) or s(r["Group ID"]),
             "size": num(r["Number of Students"], 0),
-            "parent": s(r["Parent Group ID"]),
+            "parents": split_ids(s(r["Parent Group ID"])),
         }
         for _, r in g.iterrows()
     }
     for gid, info in groups.items():
-        if info["parent"] and info["parent"] not in groups:
-            warnings.append(f"Group {gid}: parent {info['parent']} not found; ignored.")
-            info["parent"] = ""
+        bad = [p for p in info["parents"] if p not in groups]
+        for p in bad:
+            warnings.append(f"Group {gid}: parent {p} not found; ignored.")
+        info["parents"] = [p for p in info["parents"] if p in groups]
+        info["parent"] = " + ".join(info["parents"])
 
     ts = read_sheet(path, "TimeSlots")
     days: list[str] = []
@@ -157,14 +176,32 @@ def load(path: str) -> Data:
             days.append(day)
         if s(r["Break (no classes)"]).lower() == "yes":
             continue
-        raw[day].append((to_minutes(r["Start"]), to_minutes(r["End"]), s(r["Slot ID"])))
+        allowed = frozenset(x.lower() for x in split_ids(s(r.get("Allowed Session Types", ""))))
+        raw[day].append((to_minutes(r["Start"]), to_minutes(r["End"]), s(r["Slot ID"]), allowed))
     slots_by_day = {}
     for di, day in enumerate(days):
-        lst = sorted(raw[day])
-        slots_by_day[day] = [Slot(sid, day, di, p, a, b) for p, (a, b, sid) in enumerate(lst)]
+        lst = sorted(raw[day], key=lambda x: (x[0], x[1]))
+        slots_by_day[day] = [Slot(sid, day, di, p, a, b, al) for p, (a, b, sid, al) in enumerate(lst)]
+
+    def to_days(raw, who):
+        out = []
+        for x in split_ids(raw):
+            hit = [dd for dd in days if dd.lower().startswith(x.lower()[:3])]
+            if hit:
+                out.append(hit[0])
+            else:
+                warnings.append(f"Teacher {who}: day '{x}' not recognised; ignored.")
+        return out
+
+    for tid_, info in teachers.items():
+        info["days_off"] = to_days(info["days_off_raw"], tid_)
+        info["pref_days"] = to_days(info["pref_days_raw"], tid_)
 
     av = read_sheet(path, "Availability")
     unavailable, preferred, avoid = defaultdict(set), defaultdict(set), defaultdict(set)
+    for tid_, info in teachers.items():
+        for dd in info["days_off"]:
+            unavailable[tid_] |= {sl.id for sl in slots_by_day[dd]}
     target = {"unavailable": unavailable, "preferred": preferred, "avoid": avoid}
     for _, r in av.iterrows():
         tid, day, status = s(r["Teacher ID"]), s(r["Day"]), s(r["Status"]).lower()
@@ -192,13 +229,15 @@ def load(path: str) -> Data:
     c = read_sheet(path, "Courses")
     sessions: list[Session] = []
     for i, r in c.iterrows():
-        tid, gid = s(r["Teacher ID"]), s(r["Group ID"])
-        label = f"Courses row {i + 3} ({s(r['Course Code'])} {s(r['Session Type'])} {gid})"
-        if tid not in teachers:
-            warnings.append(f"{label}: teacher {tid} not found; row skipped.")
+        tids, gids = split_ids(s(r["Teacher ID"])), split_ids(s(r["Group ID"]))
+        label = f"Courses row {i + 3} ({s(r['Course Code'])} {s(r['Session Type'])} {s(r['Group ID'])})"
+        miss = [x for x in tids if x not in teachers]
+        if miss or not tids:
+            warnings.append(f"{label}: teacher {', '.join(miss) or '(blank)'} not found; row skipped.")
             continue
-        if gid not in groups:
-            warnings.append(f"{label}: group {gid} not found; row skipped.")
+        miss = [x for x in gids if x not in groups]
+        if miss or not gids:
+            warnings.append(f"{label}: group {', '.join(miss) or '(blank)'} not found; row skipped.")
             continue
         for n in range(int(num(r["Sessions / Week"], 1))):
             sessions.append(
@@ -209,8 +248,10 @@ def load(path: str) -> Data:
                     course=s(r["Course Code"]),
                     name=s(r["Course Name"]),
                     stype=s(r["Session Type"]),
-                    group=gid,
-                    teacher=tid,
+                    group=" + ".join(gids),
+                    teacher=" + ".join(tids),
+                    groups=gids,
+                    teachers=tids,
                     duration=max(1, int(num(r["Duration (slots)"], 1))),
                     room_type=s(r["Required Room Type"]),
                 )
@@ -226,13 +267,23 @@ def load(path: str) -> Data:
 
 
 def ancestors(groups: dict, gid: str) -> list[str]:
-    out, seen = [], set()
-    p = groups[gid]["parent"]
-    while p and p not in seen:
+    """All groups that contain gid's students (follows multiple parents)."""
+    out, stack = [], list(groups[gid]["parents"])
+    while stack:
+        p = stack.pop()
+        if p in out or p == gid:
+            continue
         out.append(p)
-        seen.add(p)
-        p = groups[p]["parent"]
+        stack.extend(groups[p]["parents"])
     return out
+
+
+def tnames(d, se) -> str:
+    return " + ".join(d.teachers[t]["name"] for t in se.teachers)
+
+
+def gsize(d, se) -> float:
+    return sum(d.groups[g]["size"] for g in se.groups)
 
 
 def soft(d: Data, rule_id: str) -> float:
@@ -244,42 +295,32 @@ def build_and_solve(d: Data, time_limit: float):
     m = cp_model.CpModel()
     problems: list[str] = []
 
-    # --- pre-checks (clear messages instead of a bare "infeasible") ---
-    need = defaultdict(float)
-    for se in d.sessions:
-        need[se.teacher] += se.duration  # slots (1 slot = 1 hour in the template)
-    for tid, h in need.items():
-        if h > d.teachers[tid]["max_week"]:
-            problems.append(
-                f"Teacher {tid} ({d.teachers[tid]['name']}) needs {h:g} slots/week "
-                f"but Max Teaching Hours / Week is {d.teachers[tid]['max_week']:g}."
-            )
-
-    # covers[(day, pos)] -> list of (session, var)
+    # covers[(day, pos)] -> list of (session, room, var)
     covers = defaultdict(list)
-    all_slots = {sl.id: sl for day in d.days for sl in d.slots_by_day[day]}
 
     for se in d.sessions:
-        gsize = d.groups[se.group]["size"]
+        size = gsize(d, se)
+        want = {x.lower() for x in split_ids(se.room_type)}
         rooms_ok = [
             rid for rid, ri in d.rooms.items()
-            if (not se.room_type or ri["type"].lower() == se.room_type.lower())
-            and ri["capacity"] >= gsize
+            if (not want or want & ri["types"]) and ri["capacity"] >= size
         ]
         if not rooms_ok:
             problems.append(
                 f"{se.course} {se.stype} for {se.group}: no room of type '{se.room_type}' "
-                f"with capacity >= {gsize:g}."
+                f"with capacity >= {size:g}."
             )
             continue
         for day in d.days:
             sl = d.slots_by_day[day]
             for p in range(len(sl) - se.duration + 1):
                 block = sl[p:p + se.duration]
-                # must be back-to-back (no break inside)
+                # must be back-to-back (no break inside) and allowed for this session type
                 if any(block[k].end != block[k + 1].start for k in range(len(block) - 1)):
                     continue
-                if any(b.id in d.unavailable[se.teacher] for b in block):
+                if not all(b.allows(se.stype) for b in block):
+                    continue
+                if any(b.id in d.unavailable[t] for b in block for t in se.teachers):
                     continue
                 for rid in rooms_ok:
                     v = m.NewBoolVar(f"s{se.sid}_{day}_{p}_{rid}")
@@ -288,42 +329,73 @@ def build_and_solve(d: Data, time_limit: float):
                         covers[(day, b.pos)].append((se, rid, v))
         if not se.candidates:
             problems.append(
-                f"{se.course} {se.stype} for {se.group} (teacher {se.teacher}): no free "
-                f"{se.duration}-slot block fits the teacher's availability."
+                f"{se.course} {se.stype} for {se.group} (teacher {se.teacher}): no "
+                f"{se.duration}-slot block allowed for '{se.stype}' fits the teacher's availability."
             )
             continue
         m.AddExactlyOne(v for *_, v in se.candidates)
 
+    # weekly hours pre-check (shortest possible placement of each session)
+    need = defaultdict(float)
+    for se in d.sessions:
+        if se.candidates:
+            h = min(sum(d.slots_by_day[dd][p + k].hours for k in range(se.duration))
+                    for p, dd, _, _ in se.candidates)
+            for t in se.teachers:
+                need[t] += h
+    for tid, h in need.items():
+        if h > d.teachers[tid]["max_week"] + 1e-9:
+            problems.append(
+                f"Teacher {tid} ({d.teachers[tid]['name']}) needs at least {h:g} h/week "
+                f"but Max Teaching Hours / Week is {d.teachers[tid]['max_week']:g}."
+            )
+
+    for tid, h in need.items():
+        info = d.teachers[tid]
+        if info["max_days"] and h > info["max_days"] * info["max_day"] + 1e-9:
+            problems.append(
+                f"Teacher {tid} ({info['name']}) needs at least {h:g} h/week but can only work "
+                f"{info['max_days']} days x {info['max_day']:g} h/day = {info['max_days'] * info['max_day']:g} h. "
+                f"Raise Max Working Days or Max Hours / Day."
+            )
+
     if problems:
         return None, problems
+
+    def uniq(vs):
+        seen, out = set(), []
+        for v in vs:
+            if v.Index() not in seen:
+                seen.add(v.Index())
+                out.append(v)
+        return out
 
     # --- hard constraints ---
     group_scope = {g: [g] + ancestors(d.groups, g) for g in d.groups}
     for (day, pos), items in covers.items():
         by_teacher, by_room, by_group = defaultdict(list), defaultdict(list), defaultdict(list)
         for se, rid, v in items:
-            by_teacher[se.teacher].append(v)
+            for t in se.teachers:
+                by_teacher[t].append(v)
             by_room[rid].append(v)
-            by_group[se.group].append(v)
-        for vs in by_teacher.values():
-            if len(vs) > 1:
-                m.AddAtMostOne(vs)
-        for vs in by_room.values():
+            for g in se.groups:
+                by_group[g].append(v)
+        for vs in list(by_teacher.values()) + list(by_room.values()):
             if len(vs) > 1:
                 m.AddAtMostOne(vs)
         for g, scope in group_scope.items():
-            vs = [v for gg in scope for v in by_group.get(gg, [])]
+            vs = uniq([v for gg in scope for v in by_group.get(gg, [])])
             if len(vs) > 1:
                 m.AddAtMostOne(vs)
 
-    # teacher max hours/day and /week (in slot-hours)
+    # teacher max hours/day and /week
     for tid, info in d.teachers.items():
         week_terms = []
         for day in d.days:
             terms = []
             for pos in range(len(d.slots_by_day[day])):
-                hrs = int(round(d.slots_by_day[day][pos].hours * 60))
-                terms += [hrs * v for se, _, v in covers.get((day, pos), []) if se.teacher == tid]
+                mins = int(round(d.slots_by_day[day][pos].hours * 60))
+                terms += [mins * v for se, _, v in covers.get((day, pos), []) if tid in se.teachers]
             if terms:
                 m.Add(sum(terms) <= int(info["max_day"] * 60))
                 week_terms += terms
@@ -341,15 +413,20 @@ def build_and_solve(d: Data, time_limit: float):
     objective = []
     score_terms: dict[str, list] = defaultdict(list)
 
-    # S1: tutorial after its lecture (first lecture of same course for same/parent group)
+    def in_scope(se, scope):
+        return any(g in scope for g in se.groups)
+
+    # S1: tutorial after its lecture (first lecture of same course for the same students)
     w = soft(d, "S1")
     if w:
         for tu in d.sessions:
             if tu.stype.lower() != "tutorial":
                 continue
-            scope = set(group_scope[tu.group])
+            scope = set()
+            for g in tu.groups:
+                scope |= set(group_scope[g])
             lects = [x for x in d.sessions if x.course == tu.course and x.stype.lower() == "lecture"
-                     and x.group in scope]
+                     and in_scope(x, scope)]
             if not lects:
                 continue
             first = m.NewIntVar(0, 100 * len(d.days), f"firstlec_{tu.sid}")
@@ -359,14 +436,16 @@ def build_and_solve(d: Data, time_limit: float):
             objective.append(int(w * 10) * viol)
             score_terms["S1"].append(viol)
 
-    # S2: avoid last slot of the day
+    # S2: avoid the last slot of the day that this session type may use
     w = soft(d, "S2")
     if w:
-        for day in d.days:
-            last = len(d.slots_by_day[day]) - 1
-            for se, _, v in covers.get((day, last), []):
-                objective.append(int(w * 10) * v)
-                score_terms["S2"].append(v)
+        for se in d.sessions:
+            for p, day, _, v in se.candidates:
+                sl = d.slots_by_day[day]
+                last = max(i for i, x in enumerate(sl) if x.allows(se.stype))
+                if p + se.duration - 1 == last:
+                    objective.append(int(w * 10) * v)
+                    score_terms["S2"].append(v)
 
     # S3: spread sessions of the same course row across different days
     w = soft(d, "S3")
@@ -387,24 +466,30 @@ def build_and_solve(d: Data, time_limit: float):
     w = soft(d, "S4")
     if w:
         for g, scope in group_scope.items():
+            scope = set(scope)
             for day in d.days:
                 n = len(d.slots_by_day[day])
                 occ = []
                 for pos in range(n):
-                    vs = [v for se, _, v in covers.get((day, pos), []) if se.group in scope]
+                    vs = uniq([v for se, _, v in covers.get((day, pos), []) if in_scope(se, scope)])
+                    if not vs:
+                        occ.append(0)
+                        continue
                     o = m.NewBoolVar(f"occ_{g}_{day}_{pos}")
-                    if vs:
-                        m.Add(o == sum(vs))
-                    else:
-                        m.Add(o == 0)
+                    m.Add(o == sum(vs))
                     occ.append(o)
+                if not any(not isinstance(o, int) for o in occ):
+                    continue
                 starts = []
                 for pos in range(n):
+                    if isinstance(occ[pos], int):
+                        continue
                     b = m.NewBoolVar(f"blk_{g}_{day}_{pos}")
-                    m.Add(b >= occ[pos] - (occ[pos - 1] if pos else 0))
+                    prev = occ[pos - 1] if pos else 0
+                    m.Add(b >= occ[pos] - prev)
                     starts.append(b)
                 any_cls = m.NewBoolVar(f"any_{g}_{day}")
-                m.AddMaxEquality(any_cls, occ)
+                m.AddMaxEquality(any_cls, [o for o in occ if not isinstance(o, int)])
                 gaps = m.NewIntVar(0, n, f"gaps_{g}_{day}")
                 m.Add(gaps >= sum(starts) - any_cls)
                 objective.append(int(w * 10) * gaps)
@@ -416,12 +501,48 @@ def build_and_solve(d: Data, time_limit: float):
         for (day, pos), items in covers.items():
             sid_ = d.slots_by_day[day][pos].id
             for se, _, v in items:
-                if sid_ in d.avoid[se.teacher]:
+                if any(sid_ in d.avoid[t] for t in se.teachers):
                     objective.append(int(w * 10) * v)
                     score_terms["S5 avoid"].append(v)
-                if sid_ in d.preferred[se.teacher]:
+                if any(sid_ in d.preferred[t] for t in se.teachers):
                     objective.append(-int(w * 10) * v)
                     score_terms["S5 preferred"].append(v)
+
+    # Teacher working-day indicators: works[t, day] = 1 if t teaches anything that day
+    works = {}
+    for tid, info in d.teachers.items():
+        for day in d.days:
+            vs = uniq([v for se in d.sessions if tid in se.teachers
+                       for p, dd, _, v in se.candidates if dd == day])
+            if not vs:
+                continue
+            wv = m.NewBoolVar(f"works_{tid}_{day}")
+            m.AddMaxEquality(wv, vs)
+            works[(tid, day)] = wv
+        if info["max_days"]:
+            tw = [works[(tid, day)] for day in d.days if (tid, day) in works]
+            if tw:
+                m.Add(sum(tw) <= info["max_days"])  # H7: max working days per week
+
+    # S6: teach on each teacher's preferred days (penalty per session on another day, x priority)
+    w = soft(d, "S6")
+    if w:
+        for se in d.sessions:
+            for t in se.teachers:
+                info = d.teachers[t]
+                if not info["pref_days"]:
+                    continue
+                for p, day, _, v in se.candidates:
+                    if day not in info["pref_days"]:
+                        objective.append(int(w * 10 * info["priority"] / 3) * v)
+                        score_terms["S6"].append(v)
+
+    # S7: compact teacher weeks (fewer days on campus, x priority)
+    w = soft(d, "S7")
+    if w:
+        for (tid, day), wv in works.items():
+            objective.append(int(w * 10 * d.teachers[tid]["priority"] / 3) * wv)
+            score_terms["S7"].append(wv)
 
     if objective:
         m.Minimize(sum(objective))
@@ -476,26 +597,34 @@ def header(ws, row, values, col=1):
         c.fill, c.font, c.border, c.alignment = HEAD_FILL, HEAD_FONT, BORDER, WRAP
 
 
+def time_rows(d: Data):
+    """Union of slot times over all days, chronological: [(start, end)]."""
+    return sorted({(sl.start, sl.end) for day in d.days for sl in d.slots_by_day[day]})
+
+
 def write_grid(ws, start_row, title, d: Data, cells: dict) -> int:
     """cells[(day, pos)] -> (text, stype). Returns next free row."""
     ws.cell(row=start_row, column=1, value=title).font = TITLE_FONT
     r = start_row + 1
     header(ws, r, ["Time"] + d.days)
-    max_slots = max(len(v) for v in d.slots_by_day.values())
-    ref_day = max(d.days, key=lambda x: len(d.slots_by_day[x]))
-    for pos in range(max_slots):
-        sl = d.slots_by_day[ref_day][pos]
-        tc = ws.cell(row=r + 1 + pos, column=1, value=f"{fmt(sl.start)}-{fmt(sl.end)}")
+    rows = time_rows(d)
+    pos_of = {(day, sl.start, sl.end): sl.pos for day in d.days for sl in d.slots_by_day[day]}
+    for i, (a, b) in enumerate(rows):
+        tc = ws.cell(row=r + 1 + i, column=1, value=f"{fmt(a)}-{fmt(b)}")
         tc.border, tc.font, tc.alignment = BORDER, Font(bold=True), WRAP
         for di, day in enumerate(d.days):
-            c = ws.cell(row=r + 1 + pos, column=2 + di)
+            c = ws.cell(row=r + 1 + i, column=2 + di)
             c.border, c.alignment = BORDER, WRAP
+            pos = pos_of.get((day, a, b))
+            if pos is None:
+                c.fill = PatternFill("solid", fgColor="F2F2F2")
+                continue
             if (day, pos) in cells:
                 text, stype = cells[(day, pos)]
                 c.value = text
                 c.fill = TYPE_FILL.get(stype.lower(), PatternFill())
-        ws.row_dimensions[r + 1 + pos].height = 48
-    return r + max_slots + 3
+        ws.row_dimensions[r + 1 + i].height = 48
+    return r + len(rows) + 3
 
 
 def write_results(d: Data, result, problems, out: str):
@@ -531,6 +660,8 @@ def write_results(d: Data, result, problems, out: str):
         "S4": "gaps in group days",
         "S5 avoid": "session-hours in teachers' Avoid times",
         "S5 preferred": "session-hours in teachers' Preferred times",
+        "S6": "teacher sessions outside their preferred days",
+        "S7": "teacher working days in total",
     }
     for rid, (typ, wgt, active, text) in d.rules.items():
         if typ.lower() != "soft":
@@ -561,8 +692,8 @@ def write_results(d: Data, result, problems, out: str):
             sl = d.slots_by_day[day]
             recs.append((d.days.index(day), p, [
                 day, fmt(sl[p].start), fmt(sl[p + se.duration - 1].end), se.course, se.name, se.stype,
-                se.group, d.teachers[se.teacher]["name"], d.rooms[rid]["name"],
-                d.groups[se.group]["size"], d.rooms[rid]["capacity"],
+                se.group, tnames(d, se), d.rooms[rid]["name"],
+                gsize(d, se), d.rooms[rid]["capacity"],
             ]))
         for i, (_, _, vals) in enumerate(sorted(recs, key=lambda x: (x[0], x[1]))):
             for j, v in enumerate(vals):
@@ -586,10 +717,10 @@ def write_results(d: Data, result, problems, out: str):
         group_scope = {g: [g] + ancestors(d.groups, g) for g in d.groups}
         for title, keys, pred, label in [
             ("Group Timetables", list(d.groups),
-             lambda key: (lambda se: se.group in group_scope[key]),
-             lambda se, rid: f"{se.course} {se.stype}\n{d.teachers[se.teacher]['name']}\n{d.rooms[rid]['name']}"),
+             lambda key: (lambda se: any(g in group_scope[key] for g in se.groups)),
+             lambda se, rid: f"{se.course} {se.stype}\n{tnames(d, se)}\n{d.rooms[rid]['name']}"),
             ("Teacher Timetables", list(d.teachers),
-             lambda key: (lambda se: se.teacher == key),
+             lambda key: (lambda se: key in se.teachers),
              lambda se, rid: f"{se.course} {se.stype}\n{se.group}\n{d.rooms[rid]['name']}"),
             ("Room Timetables", list(d.rooms),
              lambda key: None,
@@ -609,7 +740,7 @@ def write_results(d: Data, result, problems, out: str):
                             continue
                         for k in range(se.duration):
                             cells[(day, p + k)] = (
-                                f"{se.course} {se.stype}\n{se.group}\n{d.teachers[se.teacher]['name']}", se.stype)
+                                f"{se.course} {se.stype}\n{se.group}\n{tnames(d, se)}", se.stype)
                     name = f"{d.rooms[key]['name']} ({key}, cap {d.rooms[key]['capacity']:g})"
                 else:
                     cells = cells_for(pred(key), label)
@@ -619,21 +750,23 @@ def write_results(d: Data, result, problems, out: str):
 
         # Teacher load
         tl = wb.create_sheet("Teacher Load")
-        header(tl, 1, ["Teacher", "ID"] + d.days + ["Total Hours", "Max / Week", "Utilisation", "Max / Day"])
+        header(tl, 1, ["Teacher", "ID"] + d.days + ["Total Hours", "Max / Week", "Utilisation", "Max / Day",
+                                                     "Working Days", "Max Days", "Days Off", "Preferred Days"])
         for i, (tid, info) in enumerate(d.teachers.items()):
             per_day = defaultdict(float)
             for se in d.sessions:
-                if se.teacher != tid:
+                if tid not in se.teachers:
                     continue
                 day, p, _ = result["assign"][se.sid]
                 per_day[day] += sum(d.slots_by_day[day][p + k].hours for k in range(se.duration))
             tot = sum(per_day.values())
             vals = [info["name"], tid] + [per_day.get(x, 0) for x in d.days] + [
-                tot, info["max_week"], tot / info["max_week"] if info["max_week"] else 0, info["max_day"]]
+                tot, info["max_week"], tot / info["max_week"] if info["max_week"] else 0, info["max_day"],
+                len(per_day), info["max_days"] or "", ", ".join(info["days_off"]), ", ".join(info["pref_days"])]
             for j, v in enumerate(vals):
                 c = tl.cell(row=2 + i, column=1 + j, value=v)
                 c.border = BORDER
-            tl.cell(row=2 + i, column=len(vals) - 1).number_format = "0%"
+            tl.cell(row=2 + i, column=len(d.days) + 5).number_format = "0%"
         tl.column_dimensions["A"].width = 22
         tl.freeze_panes = "A2"
 

@@ -68,7 +68,7 @@ with st.sidebar:
     up = st.file_uploader("Filled timetable template (.xlsx)", type=["xlsx"])
     use_example = st.checkbox("Use example data", value=up is None, disabled=up is not None)
     st.header("2. Settings")
-    limit = st.slider("Max solve time (seconds)", 5, 300, 30, step=5)
+    limit = st.slider("Max solve time (seconds)", 5, 300, 90, step=5)
     go_btn = st.button("⚙️ Generate timetable", type="primary", width="stretch")
     if EXAMPLE.exists():
         st.download_button("⬇️ Download blank template", EXAMPLE.read_bytes(),
@@ -110,7 +110,8 @@ if ok:
             sid=se.sid, Day=day, day_i=d.days.index(day), pos=p, dur=se.duration,
             Start=ts.fmt(sl[p].start), End=ts.fmt(sl[p + se.duration - 1].end),
             Course=se.course, **{"Course Name": se.name, "Session Type": se.stype},
-            Group=se.group, TeacherID=se.teacher, Teacher=d.teachers[se.teacher]["name"],
+            Group=se.group, Groups=list(se.groups), TeacherID=se.teacher, Teachers=list(se.teachers),
+            Teacher=ts.tnames(d, se),
             RoomID=rid, Room=d.rooms[rid]["name"],
             Hours=sum(sl[p + k].hours for k in range(se.duration)),
         ))
@@ -157,30 +158,37 @@ tab_tt, tab_load, tab_rooms, tab_list, tab_rules = st.tabs(
 
 
 def grid_html(sub: pd.DataFrame, line2: str, line3: str) -> str:
-    ref_day = max(d.days, key=lambda x: len(d.slots_by_day[x]))
-    slots = d.slots_by_day[ref_day]
+    rows = ts.time_rows(d)
+    slot_at = {(day, sl.start, sl.end): sl for day in d.days for sl in d.slots_by_day[day]}
     cell = {}
     for _, r in sub.iterrows():
         for k in range(r.dur):
-            cell[(r.Day, r.pos + k)] = r
+            sl = d.slots_by_day[r.Day][r.pos + k]
+            cell[(r.Day, sl.start)] = r
     h = ['<table class="tt"><tr><th style="width:96px">Time</th>']
     h += [f"<th>{html.escape(x)}</th>" for x in d.days] + ["</tr>"]
-    for i, sl in enumerate(slots):
-        if i and slots[i - 1].end != sl.start:
-            h.append(f'<tr><td class="brk">{ts.fmt(slots[i-1].end)}-{ts.fmt(sl.start)}</td>'
+    for i, (a, b) in enumerate(rows):
+        if i and a - rows[i - 1][1] >= 30:
+            h.append(f'<tr><td class="brk">{ts.fmt(rows[i-1][1])}-{ts.fmt(a)}</td>'
                      f'<td class="brk" colspan="{len(d.days)}">Break</td></tr>')
-        h.append(f'<tr><td class="time">{ts.fmt(sl.start)}-{ts.fmt(sl.end)}</td>')
+        short = (b - a) <= 30
+        h.append(f'<tr><td class="time"{" style=height:40px" if short else ""}>{ts.fmt(a)}-{ts.fmt(b)}</td>')
         for day in d.days:
-            r = cell.get((day, i))
+            sl = slot_at.get((day, a, b))
+            if sl is None:
+                h.append('<td style="background:#fff"></td>')
+                continue
+            r = cell.get((day, a))
             if r is None:
-                h.append("<td></td>")
+                label = "Makeup" if sl.allowed == frozenset({"makeup"}) else ""
+                h.append(f'<td style="color:#999;font-style:italic">{label}</td>')
                 continue
             c, t = TYPE_COLOR.get(r["Session Type"], "#999"), TYPE_TINT.get(r["Session Type"], "#eee")
             tip = html.escape(f'{r["Course Name"]} | {r["Session Type"]} | {r.Start}-{r.End} | '
                               f'{r.Teacher} | {r.Room} | {r.Group}')
             h.append(
                 f'<td style="background:{t}" title="{tip}"><div class="cell" style="border-color:{c}">'
-                f'<b>{html.escape(r.Course)} · {html.escape(r["Session Type"])}</b>'
+                f'<b>{html.escape(r["Course Name"])} · {html.escape(r["Session Type"])}</b>'
                 f'<span>{html.escape(str(r[line2]))}</span>'
                 f'<span style="color:{INK2}">{html.escape(str(r[line3]))}</span></div></td>')
         h.append("</tr>")
@@ -200,9 +208,9 @@ with tab_tt:
     key = opts[c2.selectbox(view, list(opts))]
     if view == "Group":
         scope = [key] + ts.ancestors(d.groups, key)
-        sub, l2, l3 = df[df.Group.isin(scope)], "Teacher", "Room"
+        sub, l2, l3 = df[df.Groups.apply(lambda gs: any(g in scope for g in gs))], "Teacher", "Room"
     elif view == "Teacher":
-        sub, l2, l3 = df[df.TeacherID == key], "Group", "Room"
+        sub, l2, l3 = df[df.Teachers.apply(lambda x: key in x)], "Group", "Room"
     else:
         sub, l2, l3 = df[df.RoomID == key], "Group", "Teacher"
     st.markdown('<div class="legend">' + "".join(
@@ -232,7 +240,7 @@ def bar(fig_df, x, y, text, hover, xmax=None, title_x=""):
 with tab_load:
     tl = []
     for t, info in d.teachers.items():
-        hrs = df.loc[df.TeacherID == t, "Hours"].sum()
+        hrs = df.loc[df.Teachers.apply(lambda x: t in x), "Hours"].sum()
         mw = info["max_week"]
         tl.append(dict(Teacher=info["name"], ID=t, Hours=hrs, Max=mw,
                        Util=hrs / mw if mw else 0, Label=f"{hrs:g} / {mw:g} h ({hrs / mw:.0%})" if mw else f"{hrs:g} h"))
@@ -241,8 +249,25 @@ with tab_load:
     st.plotly_chart(bar(tl, "Util", "Teacher", "Label",
                         "%{y}<br>%{customdata[2]:g} of %{customdata[3]:g} hours", 1.15, "Share of weekly limit used")
                     .update_xaxes(tickformat=".0%"), width="stretch")
-    per_day = df.pivot_table(index="Teacher", columns="Day", values="Hours", aggfunc="sum", fill_value=0)
+    per_day = (df.explode("Teachers").assign(Teacher=lambda x: x.Teachers.map(lambda t: d.teachers[t]["name"]))
+               .pivot_table(index="Teacher", columns="Day", values="Hours", aggfunc="sum", fill_value=0))
     per_day = per_day.reindex(columns=d.days, fill_value=0)
+    st.markdown("**Work patterns** (days off and max working days are hard rules, preferred days are soft)")
+    wp = []
+    for t, info in d.teachers.items():
+        mine = df[df.Teachers.apply(lambda x: t in x)]
+        worked = [x for x in d.days if x in set(mine.Day)]
+        off_pref = [x for x in worked if info["pref_days"] and x not in info["pref_days"]]
+        ok_ = (not info["max_days"] or len(worked) <= info["max_days"]) and not set(worked) & set(info["days_off"])
+        wp.append({"Teacher": info["name"], "Teaching days": ", ".join(x[:3] for x in worked),
+                   "Days": len(worked), "Max days": info["max_days"] or "",
+                   "Days off": ", ".join(x[:3] for x in info["days_off"]),
+                   "Preferred days": ", ".join(x[:3] for x in info["pref_days"]),
+                   "Priority": f"{info['priority']:g}",
+                   "Status": ("✅ Met" if not off_pref else f"⚠️ {len(off_pref)} day(s) outside preferred") if ok_ else "❌ Broken"})
+    wp = pd.DataFrame(wp)
+    has_rule = (wp["Max days"] != "") | (wp["Days off"] != "") | (wp["Preferred days"] != "")
+    st.dataframe(pd.concat([wp[has_rule], wp[~has_rule]]), hide_index=True, width="stretch")
     st.markdown("**Hours per day**")
     st.dataframe(per_day, width="stretch", column_config={
         day: st.column_config.ProgressColumn(day, format="%.0f h", min_value=0,
@@ -280,7 +305,8 @@ with tab_list:
 with tab_rules:
     labels = {"S1": "tutorials before their lecture", "S2": "sessions in the last slot",
               "S3": "same-course pairs on one day", "S4": "gaps in group days",
-              "S5 avoid": "hours in teachers' Avoid times", "S5 preferred": "hours in Preferred times (good)"}
+              "S5 avoid": "hours in teachers' Avoid times", "S5 preferred": "hours in Preferred times (good)",
+              "S6": "teacher sessions outside preferred days", "S7": "teacher working days in total"}
     rr = []
     for rid, (typ, w, active, text) in d.rules.items():
         res = "Always enforced ✅" if typ.lower() == "hard" else (
