@@ -16,5 +16,8 @@ Hard rules H1-H6 are always enforced. If no timetable is possible, the Summary s
 pip install streamlit plotly ortools pandas openpyxl
 streamlit run dashboard.py
 ```
-Keep `dashboard.py`, `timetable_solver.py`, `timetable_data_template.xlsx` and the `.streamlit/` folder together. It opens in the browser: upload the filled template (or tick "Use example data"), click Generate, then browse the weekly grids by group/teacher/room, teacher load, room use, the master schedule and rule results, and download the Excel results.
+Keep `dashboard.py`, `timetable_solver.py`, `timetable_data_template.xlsx` and the `.streamlit/` folder together. It opens in the browser: upload the filled template (or pick a sample from the dropdown), click Generate, then browse the weekly grids by group/teacher/room, teacher load, room use, the master schedule and rule results, and download the Excel results.
 To share it with staff without installing Python, deploy free on Streamlit Community Cloud (push the folder to GitHub, then "New app" at share.streamlit.io).
+
+### Sample data
+Any `.xlsx` data file placed in a `samples/` folder next to `dashboard.py` appears in the sidebar's "sample data" dropdown. `samples/fall2026_data.xlsx` (the real Fall 2026 Pre-Degree schedule) is for local use only: it has real staff names, so `samples/` is git-ignored.

@@ -18,6 +18,12 @@ import timetable_solver as ts
 
 HERE = Path(__file__).parent
 EXAMPLE = HERE / "timetable_data_template.xlsx"
+# Sample datasets: the small template example, plus any .xlsx dropped into samples/
+SAMPLES = {"Small example (template)": EXAMPLE}
+SAMPLE_NAMES = {"fall2026_data.xlsx": "Fall 2026 - Pre-Degree (real schedule)"}
+for f in sorted((HERE / "samples").glob("*.xlsx")):
+    SAMPLES[SAMPLE_NAMES.get(f.name, f.stem.replace("_", " ").title())] = f
+REQUIRED_SHEETS = {"Teachers", "Rooms", "Groups", "Courses", "TimeSlots"}
 
 # Session-type colours (validated categorical slots 1-3) + light tints for cells
 TYPE_COLOR = {"Lecture": "#257de0", "Tutorial": "#f47230", "Study Session": "#00b894"}
@@ -66,7 +72,8 @@ st.markdown(
 with st.sidebar:
     st.header("1. Data")
     up = st.file_uploader("Filled timetable template (.xlsx)", type=["xlsx"])
-    use_example = st.checkbox("Use example data", value=up is None, disabled=up is not None)
+    sample = st.selectbox("...or use sample data", list(SAMPLES), disabled=up is not None,
+                          index=len(SAMPLES) - 1)
     st.header("2. Settings")
     limit = st.slider("Max solve time (seconds)", 5, 300, 90, step=5)
     go_btn = st.button("⚙️ Generate timetable", type="primary", width="stretch")
@@ -76,6 +83,14 @@ with st.sidebar:
 
 
 def run(src):
+    sheets = set(pd.ExcelFile(src).sheet_names)
+    missing = REQUIRED_SHEETS - sheets
+    if missing:
+        hint = (" This looks like a results file; upload the filled data template instead."
+                if "Master Schedule" in sheets else "")
+        raise ValueError(f"Not a timetable data file: missing sheet(s) {', '.join(sorted(missing))}.{hint}")
+    if hasattr(src, "seek"):
+        src.seek(0)
     d = ts.load(src)
     result, problems = ts.build_and_solve(d, limit)
     buf = io.BytesIO()
@@ -84,15 +99,15 @@ def run(src):
 
 
 if go_btn:
-    src = io.BytesIO(up.getvalue()) if up else (str(EXAMPLE) if use_example else None)
-    if src is None:
-        st.sidebar.error("Upload a template or tick 'Use example data'.")
-    else:
+    src = io.BytesIO(up.getvalue()) if up else str(SAMPLES[sample])
+    try:
         with st.spinner("Building the timetable..."):
             st.session_state["run"] = run(src)
+    except ValueError as e:
+        st.sidebar.error(str(e))
 
 if "run" not in st.session_state:
-    st.info("👈 Upload your template (or use the example data) and click **Generate timetable**.")
+    st.info("👈 Upload your template (or pick sample data) and click **Generate timetable**.")
     st.stop()
 
 d, result, problems, xlsx_bytes = st.session_state["run"]
@@ -260,7 +275,7 @@ with tab_load:
         off_pref = [x for x in worked if info["pref_days"] and x not in info["pref_days"]]
         ok_ = (not info["max_days"] or len(worked) <= info["max_days"]) and not set(worked) & set(info["days_off"])
         wp.append({"Teacher": info["name"], "Teaching days": ", ".join(x[:3] for x in worked),
-                   "Days": len(worked), "Max days": info["max_days"] or "",
+                   "Days": len(worked), "Max days": str(info["max_days"] or ""),
                    "Days off": ", ".join(x[:3] for x in info["days_off"]),
                    "Preferred days": ", ".join(x[:3] for x in info["pref_days"]),
                    "Priority": f"{info['priority']:g}",
